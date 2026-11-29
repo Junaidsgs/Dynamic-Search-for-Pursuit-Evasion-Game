@@ -1,5 +1,9 @@
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
 
 public class WFCCityGenerator : MonoBehaviour
 {
@@ -45,6 +49,16 @@ public class WFCCityGenerator : MonoBehaviour
         public Socket[] sockets = new Socket[4];
     }
 
+    public enum ShowcaseStage
+    {
+        Custom = 0,
+        Stage1_Vanilla2Socket = 1,
+        Stage2_ThreeSocketCurbsAndBorder = 2,
+        Stage3_LayoutRules = 3,
+        Stage4_SingleConnectedNetwork = 4,
+        Stage5_FullPolishedCity = 5
+    }
+
     [Header("Grid Settings")]
     public int gridWidth = 10;
     public int gridLength = 10;
@@ -53,6 +67,10 @@ public class WFCCityGenerator : MonoBehaviour
     public float tileSize = 2.0f;
 
     [Header("Road Layout Quality Rules")]
+    [Tooltip("When true, simulates vanilla 2-socket WFC where road curbs can touch side-by-side without pavement.")]
+    public bool allowCurbToCurbContact = false;
+    [Tooltip("Prevents RoadOpen sockets from pointing off the map boundary when borderSize == 0.")]
+    public bool blockRoadOpenAtMapEdge = true;
     [Tooltip("Forces at least one Straight road tile between any two Corners/Junctions so 4-corner circles cannot form and every block has Pavement in the middle.")]
     public bool requireStraightBetweenTurns = true;
     [Tooltip("Prevents any 2x2 square of cells from all being road tiles.")]
@@ -69,8 +87,23 @@ public class WFCCityGenerator : MonoBehaviour
     [Range(0f, 1f)] public float buildingSpawnChance = 0.6f;
     [Tooltip("Guarantees buildings spawn on Pavement tiles enclosed by roads or tucked inside road corners so blocks are never empty in the middle.")]
     public bool alwaysFillInteriorBlocks = true;
+    [Tooltip("Rotates buildings to face an adjacent (or nearest) road tile instead of a random 90-degree angle.")]
+    public bool orientBuildingsTowardRoad = true;
     [Tooltip("Additional Y-rotation offset (in degrees) applied after orienting a building toward the road.")]
     public float buildingRotationOffset = 0f;
+
+    [Header("Animated WFC Showcase (Video Recording)")]
+    [Tooltip("Leave on Custom to use your manual toggles above, or select Stage 1-5 to demonstrate step-by-step WFC improvements.")]
+    public ShowcaseStage showcaseStage = ShowcaseStage.Custom;
+    [Tooltip("When enabled, plays a cell-by-cell WFC collapse animation on Start (press V to replay, or 1-5 to animate each stage).")]
+    public bool animateGeneration = false;
+    public bool useFixedSeed = false;
+    public int fixedSeed = 42;
+    [Min(0f)] public float tileSpawnDelay = 0.025f;
+    [Min(0f)] public float buildingSpawnDelay = 0.02f;
+    [Min(0.05f)] public float popInDuration = 0.18f;
+    public bool animateBorderFirst = true;
+    public bool showShowcaseBanner = true;
 
     // Legacy prefab references kept hidden for automatic migration to tileRules
     [HideInInspector] public GameObject pavementPrefab;
@@ -91,6 +124,8 @@ public class WFCCityGenerator : MonoBehaviour
     private List<TileData> tileList = new List<TileData>();
     private int borderTileIndex = 0;
     private RoadGraphNode[,] nodeGrid;
+    private Coroutine _activeAnimCoroutine;
+    private string _showcaseStatusText = "";
 
     // Directions: 0=North(+Z), 1=East(+X), 2=South(-Z), 3=West(-X)
     private int[] dx = { 0, 1, 0, -1 };
@@ -105,7 +140,49 @@ public class WFCCityGenerator : MonoBehaviour
     void Start()
     {
         SetupTiles();
-        GenerateCity();
+        if (animateGeneration)
+        {
+            StartAnimatedCityGeneration();
+        }
+        else
+        {
+            GenerateCity();
+        }
+    }
+
+    void Update()
+    {
+        if (!animateGeneration) return;
+
+        if (WasKeyPressed(KeyCode.V))
+        {
+            StartAnimatedCityGeneration();
+        }
+        else if (WasKeyPressed(KeyCode.Alpha1))
+        {
+            showcaseStage = ShowcaseStage.Stage1_Vanilla2Socket;
+            StartAnimatedCityGeneration();
+        }
+        else if (WasKeyPressed(KeyCode.Alpha2))
+        {
+            showcaseStage = ShowcaseStage.Stage2_ThreeSocketCurbsAndBorder;
+            StartAnimatedCityGeneration();
+        }
+        else if (WasKeyPressed(KeyCode.Alpha3))
+        {
+            showcaseStage = ShowcaseStage.Stage3_LayoutRules;
+            StartAnimatedCityGeneration();
+        }
+        else if (WasKeyPressed(KeyCode.Alpha4))
+        {
+            showcaseStage = ShowcaseStage.Stage4_SingleConnectedNetwork;
+            StartAnimatedCityGeneration();
+        }
+        else if (WasKeyPressed(KeyCode.Alpha5))
+        {
+            showcaseStage = ShowcaseStage.Stage5_FullPolishedCity;
+            StartAnimatedCityGeneration();
+        }
     }
 
     // Populates tileRules from legacy prefab fields if tileRules is empty
@@ -278,7 +355,7 @@ public class WFCCityGenerator : MonoBehaviour
             return a == Socket.RoadOpen && b == Socket.RoadOpen;
 
         // Two road curbs cannot touch each other (forces a Pavement tile on the left/right of straight roads)
-        if (a == Socket.RoadCurb && b == Socket.RoadCurb)
+        if (!allowCurbToCurbContact && a == Socket.RoadCurb && b == Socket.RoadCurb)
             return false;
 
         return true;
@@ -302,19 +379,95 @@ public class WFCCityGenerator : MonoBehaviour
         return true;
     }
 
-    [ContextMenu("Generate City")]
-    public void GenerateCity()
+    [ContextMenu("Apply Showcase Stage Preset")]
+    public void ApplyShowcaseStagePreset()
     {
-        if (SearchStatsDebugger.Instance != null)
-            SearchStatsDebugger.Instance.StartWFCTimer();
+        switch (showcaseStage)
+        {
+            case ShowcaseStage.Stage1_Vanilla2Socket:
+                allowCurbToCurbContact = true;
+                blockRoadOpenAtMapEdge = false;
+                borderSize = 0;
+                requireStraightBetweenTurns = false;
+                prevent2x2RoadBlocks = false;
+                ensureSingleConnectedRoadNetwork = false;
+                alwaysFillInteriorBlocks = false;
+                orientBuildingsTowardRoad = false;
+                break;
 
-        SetupTiles();
-        if (tileList.Count == 0) return;
+            case ShowcaseStage.Stage2_ThreeSocketCurbsAndBorder:
+                allowCurbToCurbContact = false;
+                blockRoadOpenAtMapEdge = true;
+                if (borderSize < 1) borderSize = 1;
+                requireStraightBetweenTurns = false;
+                prevent2x2RoadBlocks = false;
+                ensureSingleConnectedRoadNetwork = false;
+                alwaysFillInteriorBlocks = false;
+                orientBuildingsTowardRoad = false;
+                break;
 
-        // Clear old tiles if regenerating
+            case ShowcaseStage.Stage3_LayoutRules:
+                allowCurbToCurbContact = false;
+                blockRoadOpenAtMapEdge = true;
+                if (borderSize < 1) borderSize = 1;
+                requireStraightBetweenTurns = true;
+                prevent2x2RoadBlocks = true;
+                ensureSingleConnectedRoadNetwork = false;
+                alwaysFillInteriorBlocks = false;
+                orientBuildingsTowardRoad = false;
+                break;
+
+            case ShowcaseStage.Stage4_SingleConnectedNetwork:
+                allowCurbToCurbContact = false;
+                blockRoadOpenAtMapEdge = true;
+                if (borderSize < 1) borderSize = 1;
+                requireStraightBetweenTurns = true;
+                prevent2x2RoadBlocks = true;
+                ensureSingleConnectedRoadNetwork = true;
+                alwaysFillInteriorBlocks = false;
+                orientBuildingsTowardRoad = false;
+                break;
+
+            case ShowcaseStage.Stage5_FullPolishedCity:
+                allowCurbToCurbContact = false;
+                blockRoadOpenAtMapEdge = true;
+                if (borderSize < 1) borderSize = 1;
+                requireStraightBetweenTurns = true;
+                prevent2x2RoadBlocks = true;
+                ensureSingleConnectedRoadNetwork = true;
+                alwaysFillInteriorBlocks = true;
+                orientBuildingsTowardRoad = true;
+                break;
+
+            case ShowcaseStage.Custom:
+            default:
+                break;
+        }
+    }
+
+    public string GetShowcaseStageLabel()
+    {
+        switch (showcaseStage)
+        {
+            case ShowcaseStage.Stage1_Vanilla2Socket:
+                return "Stage 1: Vanilla 2-Socket WFC";
+            case ShowcaseStage.Stage2_ThreeSocketCurbsAndBorder:
+                return "Stage 2: + 3-Socket Curbs & Borders";
+            case ShowcaseStage.Stage3_LayoutRules:
+                return "Stage 3: + No 2x2 Blobs & Straight Between Turns";
+            case ShowcaseStage.Stage4_SingleConnectedNetwork:
+                return "Stage 4: + Single Connected Road Network (BFS)";
+            case ShowcaseStage.Stage5_FullPolishedCity:
+                return "Stage 5: + Interior Block Fill & Street-Facing Buildings";
+            default:
+                return "WFC City Generator (Custom)";
+        }
+    }
+
+    void ClearCityChildren()
+    {
         for (int i = transform.childCount - 1; i >= 0; i--)
         {
-            
             #if UNITY_EDITOR
             DestroyImmediate(transform.GetChild(i).gameObject);
             #else
@@ -323,6 +476,27 @@ public class WFCCityGenerator : MonoBehaviour
         }
         allRoadNodes.Clear();
         nodeGrid = new RoadGraphNode[gridWidth, gridLength];
+    }
+
+    [ContextMenu("Generate City")]
+    public void GenerateCity()
+    {
+        StopAllCoroutines();
+        _activeAnimCoroutine = null;
+
+        if (showcaseStage != ShowcaseStage.Custom)
+            ApplyShowcaseStagePreset();
+
+        if (useFixedSeed)
+            Random.InitState(fixedSeed);
+
+        if (SearchStatsDebugger.Instance != null)
+            SearchStatsDebugger.Instance.StartWFCTimer();
+
+        SetupTiles();
+        if (tileList.Count == 0) return;
+
+        ClearCityChildren();
 
         int[,] chosenGrid = SolveGrid(100);
         bool[,] exteriorNonRoadMask = ComputeExteriorNonRoadMask(chosenGrid);
@@ -355,7 +529,9 @@ public class WFCCityGenerator : MonoBehaviour
                         GameObject b = buildingPrefabs[Random.Range(0, buildingPrefabs.Length)];
                         if (b != null)
                         {
-                            Quaternion buildingRot = GetBuildingRotationTowardRoad(chosenGrid, x, z);
+                            Quaternion buildingRot = orientBuildingsTowardRoad
+                                ? GetBuildingRotationTowardRoad(chosenGrid, x, z)
+                                : Quaternion.Euler(0f, Random.Range(0, 4) * 90f, 0f);
                             Instantiate(b, pos, buildingRot, obj.transform);
                         }
                     }
@@ -371,6 +547,262 @@ public class WFCCityGenerator : MonoBehaviour
 
         // 5. Place Pursuer, Evader, and Goal on random road nodes
         SpawnObjectsOnRoads();
+    }
+
+    [ContextMenu("Generate City (Animated)")]
+    public void StartAnimatedCityGeneration()
+    {
+        if (!Application.isPlaying)
+        {
+            Debug.LogWarning("[WFCCityGenerator] Animated generation requires Play Mode. Running instant GenerateCity() instead.");
+            GenerateCity();
+            return;
+        }
+
+        StopAllCoroutines();
+        _activeAnimCoroutine = StartCoroutine(GenerateCityAnimatedRoutine());
+    }
+
+    IEnumerator GenerateCityAnimatedRoutine()
+    {
+        if (showcaseStage != ShowcaseStage.Custom)
+            ApplyShowcaseStagePreset();
+
+        if (useFixedSeed)
+            Random.InitState(fixedSeed);
+
+        SetAgentsPaused(true);
+        _showcaseStatusText = $"{GetShowcaseStageLabel()} — Solving WFC...";
+
+        if (SearchStatsDebugger.Instance != null)
+            SearchStatsDebugger.Instance.StartWFCTimer();
+
+        SetupTiles();
+        if (tileList.Count == 0)
+        {
+            _activeAnimCoroutine = null;
+            yield break;
+        }
+
+        ClearCityChildren();
+
+        int[,] chosenGrid = SolveGrid(100, out List<Vector2Int> collapseOrder);
+        bool[,] exteriorNonRoadMask = ComputeExteriorNonRoadMask(chosenGrid);
+
+        if (SearchStatsDebugger.Instance != null)
+            SearchStatsDebugger.Instance.StopWFCTimer(CountRoadTiles(chosenGrid));
+
+        GameObject[,] spawnedTileObjects = new GameObject[gridWidth, gridLength];
+        List<RoadGraphNode> pendingRoadNodes = new List<RoadGraphNode>();
+        bool[,] spawnedMask = new bool[gridWidth, gridLength];
+
+        // Phase 1: Spawn pre-collapsed border ring first to frame the city
+        if (animateBorderFirst && borderSize > 0)
+        {
+            _showcaseStatusText = $"{GetShowcaseStageLabel()} — Framing Border...";
+            for (int x = 0; x < gridWidth; x++)
+            {
+                for (int z = 0; z < gridLength; z++)
+                {
+                    bool isBorder = x < borderSize || x >= gridWidth - borderSize ||
+                                    z < borderSize || z >= gridLength - borderSize;
+                    if (!isBorder) continue;
+
+                    SpawnAnimatedTile(chosenGrid, x, z, spawnedTileObjects, pendingRoadNodes, spawnedMask, popScale: true);
+                }
+            }
+            yield return new WaitForSeconds(Mathf.Max(0.15f, popInDuration));
+        }
+
+        // Phase 2: Play back exact WFC lowest-entropy cell-by-cell collapse order
+        int totalInner = collapseOrder.Count;
+        for (int i = 0; i < collapseOrder.Count; i++)
+        {
+            Vector2Int cell = collapseOrder[i];
+            if (spawnedMask[cell.x, cell.y]) continue;
+
+            SpawnAnimatedTile(chosenGrid, cell.x, cell.y, spawnedTileObjects, pendingRoadNodes, spawnedMask, popScale: true);
+            _showcaseStatusText = $"{GetShowcaseStageLabel()} — Collapsing WFC ({i + 1}/{totalInner})";
+
+            if (tileSpawnDelay > 0f)
+                yield return new WaitForSeconds(tileSpawnDelay);
+        }
+
+        // Catch any cells not listed in collapseOrder (e.g., if animateBorderFirst was false)
+        for (int x = 0; x < gridWidth; x++)
+        {
+            for (int z = 0; z < gridLength; z++)
+            {
+                if (!spawnedMask[x, z])
+                {
+                    SpawnAnimatedTile(chosenGrid, x, z, spawnedTileObjects, pendingRoadNodes, spawnedMask, popScale: true);
+                }
+            }
+        }
+
+        // Phase 3: Pop in buildings on interior blocks and pavements
+        if (buildingPrefabs != null && buildingPrefabs.Length > 0)
+        {
+            _showcaseStatusText = $"{GetShowcaseStageLabel()} — Spawning Buildings...";
+            for (int x = 0; x < gridWidth; x++)
+            {
+                for (int z = 0; z < gridLength; z++)
+                {
+                    int idx = chosenGrid[x, z] >= 0 ? chosenGrid[x, z] : 0;
+                    TileData tile = tileList[idx];
+                    if (tile.isRoad || !tile.canSpawnBuildings) continue;
+
+                    bool forceInteriorBuilding = alwaysFillInteriorBlocks && IsInteriorBlockCell(chosenGrid, exteriorNonRoadMask, x, z);
+                    if (forceInteriorBuilding || Random.value < buildingSpawnChance)
+                    {
+                        GameObject b = buildingPrefabs[Random.Range(0, buildingPrefabs.Length)];
+                        GameObject parentTile = spawnedTileObjects[x, z];
+                        if (b != null && parentTile != null)
+                        {
+                            Vector3 pos = parentTile.transform.position;
+                            Quaternion buildingRot = orientBuildingsTowardRoad
+                                ? GetBuildingRotationTowardRoad(chosenGrid, x, z)
+                                : Quaternion.Euler(0f, Random.Range(0, 4) * 90f, 0f);
+                            GameObject bObj = Instantiate(b, pos, buildingRot, parentTile.transform);
+                            StartCoroutine(AnimateScalePop(bObj.transform, popInDuration));
+
+                            if (buildingSpawnDelay > 0f)
+                                yield return new WaitForSeconds(buildingSpawnDelay);
+                        }
+                    }
+                }
+            }
+        }
+
+        yield return new WaitForSeconds(popInDuration);
+
+        // Phase 4: Publish road graph & spawn Pursuer, Evader, and Goal
+        allRoadNodes.Clear();
+        allRoadNodes.AddRange(pendingRoadNodes);
+        BuildRoadGraph(chosenGrid);
+        SpawnObjectsOnRoads();
+        SetAgentsPaused(false);
+
+        int compCount = GetGridRoadComponents(chosenGrid).Count;
+        _showcaseStatusText = $"{GetShowcaseStageLabel()} — Done ({allRoadNodes.Count} road tiles, {compCount} component{(compCount == 1 ? "" : "s")})";
+        _activeAnimCoroutine = null;
+    }
+
+    void SpawnAnimatedTile(
+        int[,] chosenGrid,
+        int x,
+        int z,
+        GameObject[,] spawnedTileObjects,
+        List<RoadGraphNode> pendingRoadNodes,
+        bool[,] spawnedMask,
+        bool popScale)
+    {
+        spawnedMask[x, z] = true;
+        int idx = chosenGrid[x, z] >= 0 ? chosenGrid[x, z] : 0;
+        TileData tile = tileList[idx];
+
+        Vector3 pos = transform.position + new Vector3(x * tileSize, 0f, z * tileSize);
+        Quaternion rot = Quaternion.Euler(0f, tile.yRotation, 0f);
+        GameObject obj = Instantiate(tile.prefab, pos, rot, transform);
+        obj.name = $"{tile.name}_({x},{z})";
+        spawnedTileObjects[x, z] = obj;
+
+        if (tile.isRoad)
+        {
+            RoadGraphNode node = obj.AddComponent<RoadGraphNode>();
+            node.gridPos = new Vector2Int(x, z);
+            nodeGrid[x, z] = node;
+            pendingRoadNodes.Add(node);
+        }
+
+        if (popScale)
+        {
+            StartCoroutine(AnimateScalePop(obj.transform, popInDuration));
+        }
+    }
+
+    IEnumerator AnimateScalePop(Transform target, float duration)
+    {
+        if (target == null) yield break;
+        Vector3 finalScale = target.localScale;
+        float elapsed = 0f;
+        target.localScale = Vector3.zero;
+
+        while (elapsed < duration && target != null)
+        {
+            elapsed += Time.deltaTime;
+            float t = Mathf.Clamp01(elapsed / duration);
+            // Smooth ease-out with slight overshoot pop
+            float scale = t < 0.75f
+                ? Mathf.SmoothStep(0f, 1.08f, t / 0.75f)
+                : Mathf.SmoothStep(1.08f, 1f, (t - 0.75f) / 0.25f);
+            target.localScale = finalScale * scale;
+            yield return null;
+        }
+
+        if (target != null)
+            target.localScale = finalScale;
+    }
+
+    int CountRoadTiles(int[,] grid)
+    {
+        int count = 0;
+        for (int x = 0; x < gridWidth; x++)
+            for (int z = 0; z < gridLength; z++)
+                if (grid[x, z] >= 0 && tileList[grid[x, z]].isRoad)
+                    count++;
+        return count;
+    }
+
+    void SetAgentsPaused(bool paused)
+    {
+        if (pursuer != null)
+        {
+            AStarPathfinder pPath = pursuer.GetComponent<AStarPathfinder>();
+            if (pPath != null) pPath.isPaused = paused;
+        }
+        if (evader != null)
+        {
+            AStarPathfinder ePath = evader.GetComponent<AStarPathfinder>();
+            if (ePath != null) ePath.isPaused = paused;
+            EvaderAI eAI = evader.GetComponent<EvaderAI>();
+            if (eAI != null) eAI.isPaused = paused;
+        }
+    }
+
+    static bool WasKeyPressed(KeyCode key)
+    {
+#if ENABLE_INPUT_SYSTEM
+        if (Keyboard.current == null) return false;
+        switch (key)
+        {
+            case KeyCode.V: return Keyboard.current.vKey.wasPressedThisFrame;
+            case KeyCode.Alpha1: return Keyboard.current.digit1Key.wasPressedThisFrame;
+            case KeyCode.Alpha2: return Keyboard.current.digit2Key.wasPressedThisFrame;
+            case KeyCode.Alpha3: return Keyboard.current.digit3Key.wasPressedThisFrame;
+            case KeyCode.Alpha4: return Keyboard.current.digit4Key.wasPressedThisFrame;
+            case KeyCode.Alpha5: return Keyboard.current.digit5Key.wasPressedThisFrame;
+            default: return false;
+        }
+#elif ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetKeyDown(key);
+#else
+        return false;
+#endif
+    }
+
+    void OnGUI()
+    {
+        if (!animateGeneration || !showShowcaseBanner || string.IsNullOrEmpty(_showcaseStatusText))
+            return;
+
+        float boxW = 480f;
+        float boxH = 52f;
+        float x = (Screen.width - boxW) * 0.5f;
+        float y = 10f;
+
+        GUI.Box(new Rect(x, y, boxW, boxH), _showcaseStatusText);
+        GUI.Label(new Rect(x + 12f, y + 26f, boxW - 24f, 20f), "Keys: [1]-[5] Animate WFC Stage 1-5   |   [V] Replay Current Stage");
     }
 
     // Rotates a building at (x, z) so its front (+Z at 0° in KayKit) faces an adjacent road tile (or the nearest road tile if not directly adjacent)
@@ -600,8 +1032,14 @@ public class WFCCityGenerator : MonoBehaviour
     // Runs WFC with full AC-3 constraint propagation and retries if a contradiction or disconnected road loop occurs
     int[,] SolveGrid(int maxAttempts)
     {
+        return SolveGrid(maxAttempts, out _);
+    }
+
+    int[,] SolveGrid(int maxAttempts, out List<Vector2Int> collapseOrder)
+    {
         int[,] chosenGrid = new int[gridWidth, gridLength];
         int[,] bestGrid = null;
+        List<Vector2Int> bestOrder = null;
         int bestScore = -1;
 
         List<int>[,] possible = new List<int>[gridWidth, gridLength];
@@ -617,11 +1055,14 @@ public class WFCCityGenerator : MonoBehaviour
         int innerLength = Mathf.Max(1, gridLength - 2 * borderSize);
         int targetMinRoads = Mathf.Min(minRoadTiles, Mathf.Max(4, (innerWidth * innerLength) / 3));
 
+        List<Vector2Int> attemptOrder = new List<Vector2Int>(gridWidth * gridLength);
+
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             Queue<Vector2Int> propQueue = new Queue<Vector2Int>();
+            attemptOrder.Clear();
 
-            // 1. Initialize every cell with all possible tiles (excluding RoadOpen pointing off map edges)
+            // 1. Initialize every cell with all possible tiles (excluding RoadOpen pointing off map edges when enabled)
             for (int x = 0; x < gridWidth; x++)
             {
                 for (int z = 0; z < gridLength; z++)
@@ -644,15 +1085,18 @@ public class WFCCityGenerator : MonoBehaviour
                         for (int i = 0; i < tileList.Count; i++)
                         {
                             TileData t = tileList[i];
-                            // Prevent RoadOpen from pointing outside the map boundary when borderSize == 0
-                            if (z == gridLength - 1 && t.sockets[0] == Socket.RoadOpen) continue;
-                            if (x == gridWidth - 1 && t.sockets[1] == Socket.RoadOpen) continue;
-                            if (z == 0 && t.sockets[2] == Socket.RoadOpen) continue;
-                            if (x == 0 && t.sockets[3] == Socket.RoadOpen) continue;
+                            if (blockRoadOpenAtMapEdge)
+                            {
+                                // Prevent RoadOpen from pointing outside the map boundary when borderSize == 0
+                                if (z == gridLength - 1 && t.sockets[0] == Socket.RoadOpen) continue;
+                                if (x == gridWidth - 1 && t.sockets[1] == Socket.RoadOpen) continue;
+                                if (z == 0 && t.sockets[2] == Socket.RoadOpen) continue;
+                                if (x == 0 && t.sockets[3] == Socket.RoadOpen) continue;
+                            }
 
                             possible[x, z].Add(i);
                         }
-                        if (x == 0 || x == gridWidth - 1 || z == 0 || z == gridLength - 1)
+                        if (blockRoadOpenAtMapEdge && (x == 0 || x == gridWidth - 1 || z == 0 || z == gridLength - 1))
                         {
                             propQueue.Enqueue(new Vector2Int(x, z));
                         }
@@ -710,6 +1154,7 @@ public class WFCCityGenerator : MonoBehaviour
                 chosenGrid[pick.x, pick.y] = chosenIndex;
                 possible[pick.x, pick.y].Clear();
                 possible[pick.x, pick.y].Add(chosenIndex);
+                attemptOrder.Add(pick);
 
                 propQueue.Clear();
                 propQueue.Enqueue(pick);
@@ -723,7 +1168,10 @@ public class WFCCityGenerator : MonoBehaviour
             if (!contradiction)
             {
                 if (!hasRoadRule)
+                {
+                    collapseOrder = new List<Vector2Int>(attemptOrder);
                     return chosenGrid;
+                }
 
                 List<List<Vector2Int>> components = GetGridRoadComponents(chosenGrid);
                 if (components.Count == 0)
@@ -742,11 +1190,13 @@ public class WFCCityGenerator : MonoBehaviour
                 {
                     bestScore = score;
                     bestGrid = (int[,])chosenGrid.Clone();
+                    bestOrder = new List<Vector2Int>(attemptOrder);
                 }
 
                 bool singleConnected = !ensureSingleConnectedRoadNetwork || components.Count == 1;
                 if (singleConnected && largestCompSize >= targetMinRoads)
                 {
+                    collapseOrder = new List<Vector2Int>(attemptOrder);
                     return chosenGrid;
                 }
             }
@@ -757,6 +1207,7 @@ public class WFCCityGenerator : MonoBehaviour
         {
             if (ensureSingleConnectedRoadNetwork)
                 PruneDisconnectedRoadComponents(bestGrid, safeBorderIdx);
+            collapseOrder = bestOrder != null ? bestOrder : new List<Vector2Int>();
             return bestGrid;
         }
 
@@ -769,6 +1220,7 @@ public class WFCCityGenerator : MonoBehaviour
                     chosenGrid[x, z] = safeBorderIdx;
             }
         }
+        collapseOrder = new List<Vector2Int>(attemptOrder);
         return chosenGrid;
     }
 
