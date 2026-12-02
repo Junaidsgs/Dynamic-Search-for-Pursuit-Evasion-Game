@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Events;
+
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
 #endif
@@ -104,6 +106,8 @@ public class WFCCityGenerator : MonoBehaviour
     [Min(0.05f)] public float popInDuration = 0.18f;
     public bool animateBorderFirst = true;
     public bool showShowcaseBanner = true;
+
+    public UnityEvent onCompleteWFC;
 
     // Legacy prefab references kept hidden for automatic migration to tileRules
     [HideInInspector] public GameObject pavementPrefab;
@@ -686,6 +690,8 @@ public class WFCCityGenerator : MonoBehaviour
         int compCount = GetGridRoadComponents(chosenGrid).Count;
         _showcaseStatusText = $"{GetShowcaseStageLabel()} — Done ({allRoadNodes.Count} road tiles, {compCount} component{(compCount == 1 ? "" : "s")})";
         _activeAnimCoroutine = null;
+
+        onCompleteWFC.Invoke();
     }
 
     void SpawnAnimatedTile(

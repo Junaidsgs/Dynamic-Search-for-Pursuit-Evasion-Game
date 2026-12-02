@@ -1,7 +1,9 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
+using UnityEngine.SceneManagement;
 #endif
 
 // Manages Pursuit-Evasion match rules: capture/escape/timeout detection, fair minimum-distance spawning,
@@ -53,6 +55,9 @@ public class PursuitEvasionManager : MonoBehaviour
     public float averageCaptureTime = 0f;
     public float averageEscapeTime = 0f;
 
+    public event Action<MatchState, float> OnRoundEnded;
+    public event Action OnRoundStarted;
+
     private float _endTimer = 0f;
     private float _cumulativeCaptureTime = 0f;
     private float _cumulativeEscapeTime = 0f;
@@ -83,6 +88,10 @@ public class PursuitEvasionManager : MonoBehaviour
             return;
         }
 
+        // While Game Over overlay is active, let GameOverSceneManager handle restart hotkeys
+        if (GameOverSceneManager.Instance != null && GameOverSceneManager.Instance.IsGameOver)
+            return;
+
         // Manual shortcuts: R = restart round on same city, G = regenerate city & restart round
         if (WasRestartPressed())
         {
@@ -91,7 +100,7 @@ public class PursuitEvasionManager : MonoBehaviour
         }
         if (WasNewCityPressed())
         {
-            BeginRound(regenerateCity: true);
+            SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex);
             return;
         }
 
@@ -166,6 +175,8 @@ public class PursuitEvasionManager : MonoBehaviour
             string eStrat = _evaderAI != null ? _evaderAI.GetStrategyLabel() : "Legacy A*";
             Debug.Log($"[PEG Round {roundNumber}] {outcome} in {roundElapsedTime:F2}s | Pursuer: {pAlgo} vs Evader: {eStrat}");
         }
+
+        OnRoundEnded?.Invoke(outcome, roundElapsedTime);
     }
 
     [ContextMenu("Start New Round")]
@@ -215,6 +226,7 @@ public class PursuitEvasionManager : MonoBehaviour
         roundElapsedTime = 0f;
         _endTimer = 0f;
         state = MatchState.Playing;
+        OnRoundStarted?.Invoke();
     }
 
     void PlaceAgentsFairly()
@@ -229,7 +241,7 @@ public class PursuitEvasionManager : MonoBehaviour
 
         for (int attempt = 0; attempt < 40; attempt++)
         {
-            RoadGraphNode eNode = mainNodes[Random.Range(0, mainNodes.Count)];
+            RoadGraphNode eNode = mainNodes[UnityEngine.Random.Range(0, mainNodes.Count)];
             Dictionary<RoadGraphNode, int> distFromE = ComputeHopDistances(eNode);
 
             // Pick a Pursuer node at least minPursuerEvaderHops away from Evader
@@ -292,7 +304,7 @@ public class PursuitEvasionManager : MonoBehaviour
         }
 
         if (valid.Count > 0)
-            return valid[Random.Range(0, valid.Count)];
+            return valid[UnityEngine.Random.Range(0, valid.Count)];
 
         return farthest;
     }

@@ -58,6 +58,16 @@ public class EvaderAI : MonoBehaviour
     [Tooltip("Bonus for ending on intersections with more escape branches.")]
     public float minimaxDegreeWeight = 0.6f;
 
+    [Header("Anti-Oscillation & Commitment")]
+    [Tooltip("Extra cost/penalty for immediately U-turning to the previous node when forward paths are safe.")]
+    [Min(0f)] public float backtrackPenalty = 6.0f;
+    [Tooltip("Penalty per recent visit to discourage pacing back and forth on the same street segment.")]
+    [Min(0f)] public float revisitPenalty = 3.0f;
+    [Tooltip("How many recently visited nodes to remember for anti-oscillation.")]
+    [Range(0, 16)] public int recentMemorySize = 6;
+    [Tooltip("Minimum score/cost improvement margin required before abandoning a safe committed route.")]
+    [Range(0f, 0.5f)] public float routeSwitchHysteresis = 0.15f;
+
     [Header("Debug & Gizmos")]
     public bool showPathGizmo = true;
     public bool showThreatHeatmapGizmo = true;
@@ -69,6 +79,12 @@ public class EvaderAI : MonoBehaviour
     private int _cachedGraphNodeCount = -1;
     private RoadGraphNode _cachedFirstNode = null;
     private EvaderStrategy _lastStrategy = EvaderStrategy.ThreatAwareAStar;
+
+    // Anti-oscillation history & route commitment
+    private RoadGraphNode _lastArrivedNode = null;
+    private RoadGraphNode _previousNode = null;
+    private Queue<RoadGraphNode> _recentNodes = new Queue<RoadGraphNode>();
+    private RoadGraphNode _committedFleeTarget = null;
 
     // Cached road-graph data for fast lookups & Minimax O(1) distance queries
     private Dictionary<RoadGraphNode, int> _nodeToIndex = new Dictionary<RoadGraphNode, int>();
@@ -119,15 +135,26 @@ public class EvaderAI : MonoBehaviour
             RoadGraphNode pursuerNode = pursuer != null ? city.GetClosestNode(pursuer.position) : null;
             RoadGraphNode goalNode = goal != null ? city.GetClosestNode(goal.position) : null;
 
-            currentPath = PlanPath(startNode, pursuerNode, goalNode);
-            _pathIndex = 0;
+            List<RoadGraphNode> newPath = PlanPath(startNode, pursuerNode, goalNode);
 
-            // If startNode is our current waypoint and we already have a next node, avoid pausing on startNode
-            if (currentPath.Count > 1 && Vector3.Distance(
-                    new Vector3(transform.position.x, 0f, transform.position.z),
-                    new Vector3(currentPath[0].WorldPosition.x, 0f, currentPath[0].WorldPosition.z)) < 0.2f)
+            // Hysteresis for Threat-Aware A*: stick to the current safe route unless the new route is meaningfully better
+            if (strategy == EvaderStrategy.ThreatAwareAStar &&
+                ShouldKeepExistingThreatPath(startNode, goalNode, newPath))
             {
-                _pathIndex = 1;
+                // Keep walking existing currentPath without flip-flopping
+            }
+            else
+            {
+                currentPath = newPath;
+                _pathIndex = 0;
+
+                // If startNode is our current waypoint and we already have a next node, avoid pausing on startNode
+                if (currentPath.Count > 1 && Vector3.Distance(
+                        new Vector3(transform.position.x, 0f, transform.position.z),
+                        new Vector3(currentPath[0].WorldPosition.x, 0f, currentPath[0].WorldPosition.z)) < 0.2f)
+                {
+                    _pathIndex = 1;
+                }
             }
         }
 
@@ -141,6 +168,10 @@ public class EvaderAI : MonoBehaviour
         _timer = repathRate;
         _lastPursuerDist.Clear();
         _allPairsBuilt = false;
+        _lastArrivedNode = null;
+        _previousNode = null;
+        _recentNodes.Clear();
+        _committedFleeTarget = null;
     }
 
     public string GetStrategyLabel()
@@ -237,6 +268,19 @@ public class EvaderAI : MonoBehaviour
                 if (pursuerDist != null)
                 {
                     edgeCost += ComputeThreatPenalty(neighbor, pursuerDist);
+
+                    // Anti-oscillation: discourage immediate U-turns and pacing on recently visited nodes,
+                    // while keeping the penalty far below hardAvoidRadius (+1000) so emergency U-turns still work.
+                    if (current == start && neighbor == _previousNode && backtrackPenalty > 0f)
+                    {
+                        edgeCost += backtrackPenalty;
+                    }
+                    if (revisitPenalty > 0f)
+                    {
+                        int visits = CountRecentVisits(neighbor);
+                        if (visits > 0)
+                            edgeCost += revisitPenalty * visits;
+                    }
                 }
 
                 float tentativeG = gCost[current] + edgeCost;
@@ -294,7 +338,23 @@ public class EvaderAI : MonoBehaviour
             int pGoal = _lastPursuerDist.TryGetValue(goalNode, out int pg) ? pg : int.MaxValue;
             if (eGoal < pGoal && eGoal <= 2)
             {
+                _committedFleeTarget = goalNode;
                 return ReconstructPath(evaderParent, goalNode);
+            }
+        }
+
+        // Clear committed target once reached or no longer safely ahead of Pursuer
+        if (_committedFleeTarget != null)
+        {
+            bool reached = _committedFleeTarget == evaderNode;
+            bool unreachable = !evaderDist.TryGetValue(_committedFleeTarget, out int cDE);
+            int cDP = _lastPursuerDist.TryGetValue(_committedFleeTarget, out int cdpVal) ? cdpVal : 999;
+            RoadGraphNode firstStepCommitted = unreachable ? null : GetFirstStep(evaderParent, evaderNode, _committedFleeTarget);
+            int firstStepDP = (firstStepCommitted != null && _lastPursuerDist.TryGetValue(firstStepCommitted, out int fsdp)) ? fsdp : 999;
+
+            if (reached || unreachable || cDE >= cDP || cDP <= hardAvoidRadius + 1 || firstStepDP <= hardAvoidRadius)
+            {
+                _committedFleeTarget = null;
             }
         }
 
@@ -303,6 +363,8 @@ public class EvaderAI : MonoBehaviour
 
         RoadGraphNode bestFallbackNode = evaderNode;
         float bestFallbackScore = float.NegativeInfinity;
+
+        float committedScore = float.NegativeInfinity;
 
         foreach (KeyValuePair<RoadGraphNode, int> kvp in evaderDist)
         {
@@ -323,6 +385,23 @@ public class EvaderAI : MonoBehaviour
                 score -= voronoiGoalWeight * dG;
             }
 
+            // Anti-oscillation: penalize revisiting recent tiles or immediately U-turning
+            if (revisitPenalty > 0f)
+            {
+                score -= revisitPenalty * CountRecentVisits(node);
+            }
+
+            RoadGraphNode firstStep = GetFirstStep(evaderParent, evaderNode, node);
+            if (firstStep != null && firstStep == _previousNode && backtrackPenalty > 0f)
+            {
+                score -= backtrackPenalty;
+            }
+
+            if (node == _committedFleeTarget)
+            {
+                committedScore = score;
+            }
+
             // Nodes with dE < dP belong to the Evader's safe Voronoi territory
             if (dE < dP && dP > hardAvoidRadius)
             {
@@ -340,7 +419,19 @@ public class EvaderAI : MonoBehaviour
             }
         }
 
-        RoadGraphNode chosenTarget = bestSafeNode != null ? bestSafeNode : bestFallbackNode;
+        // Hysteresis: stick with committed flee target unless a new target is decisively better
+        RoadGraphNode chosenTarget;
+        if (_committedFleeTarget != null && !float.IsNegativeInfinity(committedScore) &&
+            bestSafeScore <= committedScore + Mathf.Max(2.5f, Mathf.Abs(committedScore) * routeSwitchHysteresis))
+        {
+            chosenTarget = _committedFleeTarget;
+        }
+        else
+        {
+            chosenTarget = bestSafeNode != null ? bestSafeNode : bestFallbackNode;
+            _committedFleeTarget = chosenTarget;
+        }
+
         if (chosenTarget == null || chosenTarget == evaderNode)
             return new List<RoadGraphNode> { evaderNode };
 
@@ -374,9 +465,7 @@ public class EvaderAI : MonoBehaviour
             return new List<RoadGraphNode> { evaderNode };
 
         int bestNextIdx = eIdx;
-        float bestVal = float.NegativeInfinity;
-        float alpha = float.NegativeInfinity;
-        float beta = float.PositiveInfinity;
+        float bestAdjustedVal = float.NegativeInfinity;
 
         List<RoadGraphNode> moves = GetOrderedMoves(evaderNode, pIdx, gIdx, maximizeForEvader: true);
         for (int i = 0; i < moves.Count; i++)
@@ -385,18 +474,29 @@ public class EvaderAI : MonoBehaviour
             if (candidate == null || !_nodeToIndex.TryGetValue(candidate, out int nextE))
                 continue;
 
-            float val = AlphaBeta(nextE, pIdx, gIdx, minimaxDepth - 1, alpha, beta, isEvaderTurn: false);
-            if (val > bestVal)
+            // Evaluate each of the 2-4 root neighbors with full bounds so anti-oscillation tie-breakers stay exact
+            float rawVal = AlphaBeta(nextE, pIdx, gIdx, minimaxDepth - 1, float.NegativeInfinity, float.PositiveInfinity, isEvaderTurn: false);
+
+            // Apply anti-oscillation bias (far smaller than capture +/-10000 so emergency U-turns are never blocked)
+            float adjustedVal = rawVal;
+            if (candidate == _previousNode && backtrackPenalty > 0f)
             {
-                bestVal = val;
-                bestNextIdx = nextE;
+                adjustedVal -= backtrackPenalty * 0.6f;
+            }
+            if (revisitPenalty > 0f)
+            {
+                int visits = CountRecentVisits(candidate);
+                if (visits > 0)
+                    adjustedVal -= revisitPenalty * 0.5f * visits;
             }
 
-            if (val > alpha)
-                alpha = val;
+            if (adjustedVal > bestAdjustedVal)
+            {
+                bestAdjustedVal = adjustedVal;
+                bestNextIdx = nextE;
+            }
         }
 
-        // Build a short 2-3 step principal variation path so movement stays smooth between repaths
         List<RoadGraphNode> result = new List<RoadGraphNode> { evaderNode };
         if (bestNextIdx != eIdx)
         {
@@ -592,8 +692,91 @@ public class EvaderAI : MonoBehaviour
 
         if (Vector3.Distance(transform.position, waypoint) < 0.15f)
         {
+            RecordArrivedNode(targetNode);
             _pathIndex++;
         }
+    }
+
+    void RecordArrivedNode(RoadGraphNode arrived)
+    {
+        if (arrived == null || arrived == _lastArrivedNode)
+            return;
+
+        _previousNode = _lastArrivedNode;
+        _lastArrivedNode = arrived;
+
+        if (recentMemorySize > 0)
+        {
+            _recentNodes.Enqueue(arrived);
+            while (_recentNodes.Count > recentMemorySize)
+            {
+                _recentNodes.Dequeue();
+            }
+        }
+    }
+
+    int CountRecentVisits(RoadGraphNode node)
+    {
+        if (node == null || _recentNodes.Count == 0) return 0;
+        int count = 0;
+        foreach (RoadGraphNode recent in _recentNodes)
+        {
+            if (recent == node) count++;
+        }
+        return count;
+    }
+
+    bool ShouldKeepExistingThreatPath(RoadGraphNode startNode, RoadGraphNode goalNode, List<RoadGraphNode> candidatePath)
+    {
+        if (routeSwitchHysteresis <= 0f || currentPath == null || _pathIndex >= currentPath.Count || goalNode == null)
+            return false;
+
+        if (currentPath[_pathIndex] != startNode || currentPath[currentPath.Count - 1] != goalNode)
+            return false;
+
+        if (candidatePath == null || candidatePath.Count < 2)
+            return false;
+
+        // Abort existing path immediately if Pursuer entered its hard-avoid zone
+        for (int i = _pathIndex; i < currentPath.Count; i++)
+        {
+            RoadGraphNode n = currentPath[i];
+            if (n == null) return false;
+            if (_lastPursuerDist.TryGetValue(n, out int hops) && hops <= hardAvoidRadius)
+                return false;
+        }
+
+        float existingCost = EvaluateThreatPathCost(currentPath, _pathIndex);
+        float newCost = EvaluateThreatPathCost(candidatePath, 0);
+
+        return existingCost <= newCost * (1f + routeSwitchHysteresis);
+    }
+
+    float EvaluateThreatPathCost(List<RoadGraphNode> path, int startIdx)
+    {
+        float total = 0f;
+        for (int i = startIdx; i < path.Count - 1; i++)
+        {
+            RoadGraphNode a = path[i];
+            RoadGraphNode b = path[i + 1];
+            if (a == null || b == null) return float.PositiveInfinity;
+            total += Vector3.Distance(a.WorldPosition, b.WorldPosition);
+            total += ComputeThreatPenalty(b, _lastPursuerDist);
+        }
+        return total;
+    }
+
+    static RoadGraphNode GetFirstStep(Dictionary<RoadGraphNode, RoadGraphNode> cameFrom, RoadGraphNode start, RoadGraphNode target)
+    {
+        RoadGraphNode curr = target;
+        int guard = 0;
+        while (curr != null && cameFrom.TryGetValue(curr, out RoadGraphNode prev) && guard++ < 2000)
+        {
+            if (prev == start)
+                return curr;
+            curr = prev;
+        }
+        return null;
     }
 
     void AutoResolveReferences()
